@@ -17,6 +17,7 @@
 import copy
 import math
 import warnings
+from dataclasses import dataclass
 from typing import List, Optional, Tuple, Union
 
 import torch
@@ -26,6 +27,7 @@ from torch import nn
 from torch.nn import BCEWithLogitsLoss, CrossEntropyLoss, MSELoss
 
 from transformers.activations import ACT2FN
+from transformers.generation import GenerationMixin
 from transformers.modeling_attn_mask_utils import (
     _prepare_4d_attention_mask,
     _prepare_4d_attention_mask_for_sdpa,
@@ -634,7 +636,7 @@ BART_ATTENTION_CLASSES = {
 
 
 class BartEncoderLayer(nn.Module):
-    def __init__(self, config: BartConfig):
+    def __init__(self, config: BartConfig, first_layer: bool = False):
         super().__init__()
         self.embed_dim = config.d_model
 
@@ -645,7 +647,10 @@ class BartEncoderLayer(nn.Module):
             config=config,
         )
         self.self_attn_layer_norm = nn.LayerNorm(self.embed_dim)
-        self.cross_attn = BART_ATTENTION_CLASSES[config._attn_implementation](
+        # The first history attention supplies the weights for the user vector.
+        # SDPA can handle the rectangular article-to-history mask on later layers.
+        history_attention = BartAttention if first_layer or config._attn_implementation == "eager" else BartSdpaAttention
+        self.cross_attn = history_attention(
             embed_dim=self.embed_dim,
             num_heads=config.encoder_cross_attention_heads,
             dropout=config.attention_dropout,
@@ -666,10 +671,12 @@ class BartEncoderLayer(nn.Module):
         attention_mask: torch.FloatTensor,
         layer_head_mask: torch.FloatTensor,
         output_attentions: Optional[bool] = False,
-    ) -> Tuple[torch.FloatTensor, Optional[torch.FloatTensor]]:
+        output_history_attention: bool = False,
+        has_history: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.FloatTensor, Optional[torch.FloatTensor], Optional[torch.FloatTensor]]:
         """
         Args:
-            history (`torch.FloatTensor`): input to the layer of shape `(seq_len, batch, embed_dim)`
+            history (`torch.FloatTensor`): clicked title vectors of shape `(batch, click_len, embed_dim)`
             h_attention_mask(`torch.FloatTensor`): attention mask of size
                 `(batch, 1, tgt_len, click_len)` where padding elements are indicated by very large negative values.
             hidden_states (`torch.FloatTensor`): input to the layer of shape `(batch, seq_len, embed_dim)`
@@ -694,17 +701,20 @@ class BartEncoderLayer(nn.Module):
         hidden_states = self.self_attn_layer_norm(hidden_states)
 
         # cross attn
+        cross_attn_weights = None
         if history is not None:
             residual = hidden_states
             hidden_states, cross_attn_weights, _ = self.cross_attn(
                 hidden_states=hidden_states,
                 key_value_states=history,
                 attention_mask=h_attention_mask,
-                output_attentions=output_attentions,
+                output_attentions=output_history_attention,
             )
             hidden_states = nn.functional.dropout(hidden_states, p=self.dropout, training=self.training)
             hidden_states = residual + hidden_states
             hidden_states = self.cross_attn_layer_norm(hidden_states)
+            if has_history is not None:
+                hidden_states = torch.where(has_history[:, None, None], hidden_states, residual)
 
         # fully connected
         residual = hidden_states
@@ -721,13 +731,7 @@ class BartEncoderLayer(nn.Module):
             clamp_value = torch.finfo(hidden_states.dtype).max - 1000
             hidden_states = torch.clamp(hidden_states, min=-clamp_value, max=clamp_value)
 
-        outputs = (hidden_states,)
-
-        if history is not None and output_attentions:
-            outputs += (attn_weights, cross_attn_weights,)
-        else:
-            outputs += (attn_weights, )
-        return outputs
+        return hidden_states, attn_weights, cross_attn_weights
 
 
 class BartDecoderLayer(nn.Module):
@@ -748,7 +752,8 @@ class BartDecoderLayer(nn.Module):
         self.activation_dropout = config.activation_dropout
 
         self.self_attn_layer_norm = nn.LayerNorm(self.embed_dim)
-        self.encoder_attn = BART_ATTENTION_CLASSES[config._attn_implementation](
+        cross_attention = BartAttention if config._attn_implementation == "eager" else BartSdpaAttention
+        self.encoder_attn = cross_attention(
             self.embed_dim,
             config.decoder_attention_heads,
             dropout=config.attention_dropout,
@@ -884,16 +889,15 @@ class BartPreTrainedModel(PreTrainedModel):
     _supports_flash_attn_2 = True
     _supports_sdpa = True
 
+    @torch.no_grad()
     def _init_weights(self, module):
-        std = self.config.init_std
-        if isinstance(module, nn.Linear):
-            module.weight.data.normal_(mean=0.0, std=std)
-            if module.bias is not None:
-                module.bias.data.zero_()
-        elif isinstance(module, nn.Embedding):
-            module.weight.data.normal_(mean=0.0, std=std)
-            if module.padding_idx is not None:
-                module.weight.data[module.padding_idx].zero_()
+        # Newer HF loaders initialize missing parameters after loading the checkpoint.
+        if isinstance(module, (nn.Linear, nn.Embedding)) and not getattr(module.weight, "_is_hf_initialized", False):
+            nn.init.normal_(module.weight, std=self.config.init_std)
+            if isinstance(module, nn.Embedding) and module.padding_idx is not None:
+                module.weight[module.padding_idx].zero_()
+        if isinstance(module, nn.Linear) and module.bias is not None and not getattr(module.bias, "_is_hf_initialized", False):
+            nn.init.zeros_(module.bias)
 
     @property
     def dummy_inputs(self):
@@ -1086,23 +1090,30 @@ class AttentionPooling(nn.Module):
         self.att_fc2 = nn.Linear(d_model//2, 1)
 
     def forward(self, x, attn_mask=None):
-        # x: [bz, seq_len, d_h]
-        # attn_mask: [bz, seq_len]
-        bz = x.shape[0]
-        e = self.att_fc1(x)  # (bz, seq_len, d_h/2)
-        e = nn.Tanh()(e)
-        alpha = self.att_fc2(e)  # (bz, seq_len, 1)
-        alpha = torch.exp(alpha)
-
+        scores = self.att_fc2(torch.tanh(self.att_fc1(x))).squeeze(-1).float()
         if attn_mask is not None:
-            alpha = alpha * attn_mask.unsqueeze(2)
+            scores = scores.masked_fill(~attn_mask.bool(), torch.finfo(scores.dtype).min)
+        weights = scores.softmax(dim=1)
+        if attn_mask is not None:
+            weights = weights.masked_fill(~attn_mask.bool(), 0)
+        return torch.bmm(weights.to(x.dtype).unsqueeze(1), x).squeeze(1)
 
-        # alpha = nn.functional.softmax(alpha, dim=1)
-        alpha = alpha / (torch.sum(alpha, dim=1, keepdim=True) + 1e-8)
 
-        x = torch.bmm(x.permute(0, 2, 1), alpha)
-        x = torch.reshape(x, (bz, -1))  # (bz, d_h)
-        return x
+@dataclass
+class FpgEncoderOutput(BaseModelOutput):
+    user_vec: Optional[torch.Tensor] = None
+    has_history: Optional[torch.Tensor] = None
+    attention_mask: Optional[torch.Tensor] = None
+
+
+def _as_encoder_output(outputs):
+    if isinstance(outputs, BaseModelOutput):
+        return outputs
+    if isinstance(outputs[0], BaseModelOutput):
+        # Direct encoder callers historically receive (encoder output, user vector).
+        encoded, user = outputs
+        return FpgEncoderOutput(**{**encoded, "user_vec": user})
+    return BaseModelOutput(*outputs)
 
 
 class BartEncoder(BartPreTrainedModel):
@@ -1156,7 +1167,9 @@ class BartEncoder(BartPreTrainedModel):
             config.max_position_embeddings,
             embed_dim,
         )
-        self.layers = nn.ModuleList([BartEncoderLayer(config) for _ in range(config.encoder_layers)])
+        self.layers = nn.ModuleList(
+            BartEncoderLayer(config, first_layer=idx == 0) for idx in range(config.encoder_layers)
+        )
         self._use_flash_attention_2 = config._attn_implementation == "flash_attention_2"
         self._use_sdpa = config._attn_implementation == "sdpa"
         self.layernorm_embedding = nn.LayerNorm(embed_dim)
@@ -1166,17 +1179,21 @@ class BartEncoder(BartPreTrainedModel):
         self.post_init()
 
     def user_model(self, h_inputs_ids):
-        h_input_shape = h_inputs_ids.size()  # (batch_size, click_length, title_length  )
-        h_inputs_ids = torch.reshape(h_inputs_ids, (-1, h_input_shape[-1]))  # (bsz*click_length, title_length)
-        # work mask for attn pooling
-        h_words_mask = torch.ones_like(h_inputs_ids)
-        h_words_mask[:, :] = h_inputs_ids[:, :]
-        h_words_mask[h_words_mask == self.padding_idx] = 0
-        h_words_mask[h_words_mask != 0] = 1
-        # embedding inputs
-        h_inputs_embeds = self.embed_history(h_inputs_ids) * self.embed_scale  # (bsz*click_lenh, title_len, d_model)
-        # go through rnn
-        # history = self.history_rnn(h_inputs_embeds)[-1].permute(1, 0, 2)
+        batch_size, click_count, title_length = h_inputs_ids.shape
+        h_inputs_ids = h_inputs_ids.reshape(-1, title_length)
+        title_indices = None
+        if not self.training and batch_size > 1:
+            # Users and articles can share clicked titles. Their title encodings are identical in eval mode.
+            h_inputs_ids, title_indices = torch.unique(h_inputs_ids, dim=0, return_inverse=True)
+        if not self.training and self.user_encoder_type == "rnn":
+            # A unidirectional GRU cannot use trailing pads at any earlier, pooled token.
+            positions = torch.arange(1, title_length + 1, device=h_inputs_ids.device)
+            occupied = h_inputs_ids.ne(self.padding_idx).any(dim=0)
+            width = positions.masked_fill(~occupied, 0).max().clamp_min(1).item()
+            h_inputs_ids = h_inputs_ids[:, :width]
+        # Historical BART checkpoints exclude both padding and token 0 (BOS) from pooling.
+        h_words_mask = h_inputs_ids.ne(self.padding_idx) & h_inputs_ids.ne(0)
+        h_inputs_embeds = self.embed_history(h_inputs_ids) * self.embed_scale
 
         if self.user_encoder_type == 'rnn':
             history = self.history_encoder(h_inputs_embeds)[0]  # (bsz*click_len, title_len, d_model)
@@ -1192,15 +1209,11 @@ class BartEncoder(BartPreTrainedModel):
         else:
             raise ValueError('Invalid user_encoder_type!')
 
-        history = self.attn_pool_word(history, h_words_mask)  # (bsz*click_len, d_model)
-        history = torch.reshape(history,
-                                (h_input_shape[0], h_input_shape[1], self.d_model))  # (bsz, click_len, d_model)
-
-        history = nn.functional.dropout(history, p=self.dropout, training=self.training)
-        # user behavior vec
-        # user = self.attn_pool_word(history, h_attention_mask)   # (bsz, d_model)
-
-        return history
+        history = self.attn_pool_word(history, h_words_mask)
+        if title_indices is not None:
+            history = history.index_select(0, title_indices)
+        history = history.reshape(batch_size, click_count, self.d_model)
+        return nn.functional.dropout(history, p=self.dropout, training=self.training)
     
     def get_input_embeddings(self):
         return self.embed_tokens
@@ -1291,6 +1304,9 @@ class BartEncoder(BartPreTrainedModel):
         hidden_states = nn.functional.dropout(hidden_states, p=self.dropout, training=self.training)
 
         # expand attention_mask
+        if attention_mask is None and input_ids is not None:
+            attention_mask = input_ids.ne(self.padding_idx)
+        article_mask = attention_mask
         if attention_mask is not None:
             if self._use_flash_attention_2:
                 attention_mask = attention_mask if 0 in attention_mask else None
@@ -1306,14 +1322,22 @@ class BartEncoder(BartPreTrainedModel):
         encoder_states = () if output_hidden_states else None
         all_attentions = () if output_attentions else None
 
-        # get h_input_ids and h_inputs_embeds
-        if h_inputs_ids is not None:
+        history = None
+        has_history = None
+        history_cross_attention = None
+        if h_inputs_ids is not None and h_inputs_ids.size(1) and h_inputs_ids.size(2):
             history = self.user_model(h_inputs_ids)
-            h_mask = h_attention_mask
-            h_attention_mask = _prepare_4d_attention_mask(h_attention_mask, inputs_embeds.dtype, input_ids.shape[-1])
-        else:
-            history = None
-            h_attention_mask = None
+            if h_attention_mask is None:
+                words = h_inputs_ids.ne(self.padding_idx)
+                for special_id in (self.config.bos_token_id, self.config.eos_token_id):
+                    if special_id is not None:
+                        words = words & h_inputs_ids.ne(special_id)
+                h_attention_mask = words.any(dim=-1)
+            click_mask = h_attention_mask.bool()
+            has_history = click_mask.any(dim=1)
+            if article_mask is not None:
+                has_history = has_history & article_mask.bool().any(dim=1)
+            h_attention_mask = _prepare_4d_attention_mask(click_mask, inputs_embeds.dtype, hidden_states.size(1))
         # check if head_mask has a correct number of layers specified if desired
         if head_mask is not None:
             if head_mask.size()[0] != (len(self.layers)):
@@ -1333,58 +1357,41 @@ class BartEncoder(BartPreTrainedModel):
                     to_drop = True
 
             if to_drop:
-                layer_outputs = (None, None)
+                layer_outputs = (None, None, None)
             else:
+                need_history_weights = history is not None and history_cross_attention is None
+                layer_args = (
+                    history, h_attention_mask, hidden_states, attention_mask,
+                    head_mask[idx] if head_mask is not None else None,
+                    output_attentions, need_history_weights, has_history,
+                )
                 if self.gradient_checkpointing and self.training:
-                    layer_outputs = self._gradient_checkpointing_func(
-                        encoder_layer.__call__,
-                        
-                        history,
-                        h_attention_mask,
-                        hidden_states,
-                        attention_mask,
-                        (head_mask[idx] if head_mask is not None else None),
-                        output_attentions=True,
-                    )
+                    layer_outputs = self._gradient_checkpointing_func(encoder_layer.__call__, *layer_args)
                 else:
-                    layer_outputs = encoder_layer(
-                        history,
-                        h_attention_mask,
-                        hidden_states,
-                        attention_mask,
-                        layer_head_mask=(head_mask[idx] if head_mask is not None else None),
-                        output_attentions=True,
-                    )
-
+                    layer_outputs = encoder_layer(*layer_args)
                 hidden_states = layer_outputs[0]
-            if h_inputs_ids is not None and idx == 0:
-                history_cross_attention = layer_outputs[2]
+                if need_history_weights:
+                    history_cross_attention = layer_outputs[2]
 
             if output_attentions:
                 all_attentions = all_attentions + (layer_outputs[1],)
-        
-        
-        if h_inputs_ids is not None:
-        # user vec
-        # bsz, self.num_heads, src_len, click_len
-            history_cross_attention = history_cross_attention.mean(1)
-            history_cross_attention = history_cross_attention.mean(1)
-            history_cross_attention =  history_cross_attention * h_mask
-
-            porb = history_cross_attention / (torch.sum(history_cross_attention, dim=1, keepdim=True) + 1e-8)
-            # bsz, click_len, 1
-            user = torch.bmm(history.permute(0, 2, 1), porb.unsqueeze(2))
-            user = torch.reshape(user, (history.size()[0], -1))  # (bsz, d_model)
-        else:
-            user = None
+        user = None
+        if history_cross_attention is not None:
+            weights = history_cross_attention.mean(dim=1, dtype=torch.float32)
+            if article_mask is not None:
+                weights = weights.masked_fill(~article_mask.bool().unsqueeze(-1), 0)
+            weights = weights.sum(dim=1).masked_fill(~click_mask, 0)
+            weights = weights / weights.sum(dim=1, keepdim=True).clamp_min(torch.finfo(weights.dtype).tiny)
+            user = torch.bmm(weights.to(history.dtype).unsqueeze(1), history).squeeze(1)
 
         if output_hidden_states:
             encoder_states = encoder_states + (hidden_states,)
 
         if not return_dict:
             return tuple(v for v in [hidden_states, encoder_states, all_attentions] if v is not None)
-        return BaseModelOutput(
-            last_hidden_state=hidden_states, hidden_states=encoder_states, attentions=all_attentions
+        return FpgEncoderOutput(
+            last_hidden_state=hidden_states, hidden_states=encoder_states, attentions=all_attentions,
+            user_vec=user, has_history=has_history, attention_mask=article_mask,
         ), user
 
 
@@ -1447,6 +1454,7 @@ class BartDecoder(BartPreTrainedModel):
         output_attentions: Optional[bool] = None,
         output_hidden_states: Optional[bool] = None,
         return_dict: Optional[bool] = None,
+        has_history: Optional[torch.Tensor] = None,
     ) -> Union[Tuple, BaseModelOutputWithPastAndCrossAttentions]:
         r"""
         Args:
@@ -1541,14 +1549,17 @@ class BartDecoder(BartPreTrainedModel):
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input)
 
-        # replace <eos> token with user vec
-        if user_vec is not None:
-            inputs_embeds[:, 0, :] = user_vec
+        # The cached prefix already contains the personalized start token.
+        if user_vec is not None and past_key_values_length == 0:
+            start = user_vec.to(inputs_embeds.dtype)
+            if has_history is not None:
+                start = torch.where(has_history[:, None], start, inputs_embeds[:, 0])
+            inputs_embeds = torch.cat((start.unsqueeze(1), inputs_embeds[:, 1:]), dim=1)
         
         if self._use_flash_attention_2:
             # 2d mask is passed through the layers
             attention_mask = attention_mask if (attention_mask is not None and 0 in attention_mask) else None
-        elif self._use_sdpa and not output_attentions and cross_attn_head_mask is None:
+        elif self._use_sdpa and not output_attentions and head_mask is None:
             # output_attentions=True & cross_attn_head_mask can not be supported when using SDPA, and we fall back on
             # the manual implementation that requires a 4D causal mask in all cases.
             attention_mask = _prepare_4d_causal_attention_mask_for_sdpa(
@@ -1565,9 +1576,7 @@ class BartDecoder(BartPreTrainedModel):
 
         # expand encoder attention mask
         if encoder_hidden_states is not None and encoder_attention_mask is not None:
-            if self._use_flash_attention_2:
-                encoder_attention_mask = encoder_attention_mask if 0 in encoder_attention_mask else None
-            elif self._use_sdpa and cross_attn_head_mask is None and not output_attentions:
+            if (self._use_sdpa or self._use_flash_attention_2) and cross_attn_head_mask is None and not output_attentions:
                 # output_attentions=True & cross_attn_head_mask can not be supported when using SDPA, and we fall back on
                 # the manual implementation that requires a 4D causal mask in all cases.
                 # [bsz, seq_len] -> [bsz, 1, tgt_seq_len, src_seq_len]
@@ -1687,7 +1696,10 @@ class BartDecoder(BartPreTrainedModel):
     BART_START_DOCSTRING,
 )
 class BartModel(BartPreTrainedModel):
-    _tied_weights_keys = ["encoder.embed_tokens.weight", "decoder.embed_tokens.weight"]
+    _tied_weights_keys = {
+        "encoder.embed_tokens.weight": "shared.weight",
+        "decoder.embed_tokens.weight": "shared.weight",
+    }
 
     def __init__(self, config: BartConfig):
         super().__init__(config)
@@ -1746,6 +1758,7 @@ class BartModel(BartPreTrainedModel):
         output_attentions: Optional[bool] = None,
         output_hidden_states: Optional[bool] = None,
         return_dict: Optional[bool] = None,
+        user_vec: Optional[torch.Tensor] = None,
     ) -> Union[Tuple, Seq2SeqModelOutput]:
         # different to other models, Bart automatically creates decoder_input_ids from
         # input_ids if no decoder_input_ids are provided
@@ -1769,7 +1782,7 @@ class BartModel(BartPreTrainedModel):
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
 
         if encoder_outputs is None:
-            encoder_outputs, user = self.encoder(
+            encoder_outputs, _ = self.encoder(
                 h_inputs_ids=h_inputs_ids,
                 h_attention_mask=h_attention_mask,
                 input_ids=input_ids,
@@ -1778,22 +1791,22 @@ class BartModel(BartPreTrainedModel):
                 inputs_embeds=inputs_embeds,
                 output_attentions=output_attentions,
                 output_hidden_states=output_hidden_states,
-                return_dict=return_dict,
+                return_dict=True,
             )
-        # If the user passed a tuple for encoder_outputs, we wrap it in a BaseModelOutput when return_dict=True
-        elif return_dict and not isinstance(encoder_outputs, BaseModelOutput):
-            encoder_outputs = BaseModelOutput(
-                last_hidden_state=encoder_outputs[0],
-                hidden_states=encoder_outputs[1] if len(encoder_outputs) > 1 else None,
-                attentions=encoder_outputs[2] if len(encoder_outputs) > 2 else None,
-            )
+        else:
+            encoder_outputs = _as_encoder_output(encoder_outputs)
+        if user_vec is None:
+            user_vec = getattr(encoder_outputs, "user_vec", None)
+        if attention_mask is None:
+            attention_mask = getattr(encoder_outputs, "attention_mask", None)
 
         # decoder outputs consists of (dec_features, past_key_value, dec_hidden, dec_attn)
         decoder_outputs = self.decoder(
             input_ids=decoder_input_ids,
             attention_mask=decoder_attention_mask,
             encoder_hidden_states=encoder_outputs[0],
-            user_vec=user,
+            user_vec=user_vec,
+            has_history=getattr(encoder_outputs, "has_history", None),
             encoder_attention_mask=attention_mask,
             head_mask=decoder_head_mask,
             cross_attn_head_mask=cross_attn_head_mask,
@@ -1806,7 +1819,8 @@ class BartModel(BartPreTrainedModel):
         )
 
         if not return_dict:
-            return decoder_outputs + encoder_outputs
+            encoder_tuple = (encoder_outputs.last_hidden_state, encoder_outputs.hidden_states, encoder_outputs.attentions)
+            return decoder_outputs + tuple(value for value in encoder_tuple if value is not None)
 
         return Seq2SeqModelOutput(
             last_hidden_state=decoder_outputs.last_hidden_state,
@@ -1823,9 +1837,9 @@ class BartModel(BartPreTrainedModel):
 @add_start_docstrings(
     "The BART Model with a language modeling head. Can be used for summarization.", BART_START_DOCSTRING
 )
-class FpgForConditionalGeneration(BartPreTrainedModel):
+class FpgForConditionalGeneration(BartPreTrainedModel, GenerationMixin):
     base_model_prefix = "model"
-    _tied_weights_keys = ["encoder.embed_tokens.weight", "decoder.embed_tokens.weight", "lm_head.weight"]
+    _tied_weights_keys = {"lm_head.weight": "model.shared.weight"}
     _keys_to_ignore_on_load_missing = ["final_logits_bias"]
 
     def __init__(self, config: BartConfig):
@@ -1886,6 +1900,7 @@ class FpgForConditionalGeneration(BartPreTrainedModel):
         output_attentions: Optional[bool] = None,
         output_hidden_states: Optional[bool] = None,
         return_dict: Optional[bool] = None,
+        user_vec: Optional[torch.Tensor] = None,
     ) -> Union[Tuple, Seq2SeqLMOutput]:
         r"""
         labels (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
@@ -1913,6 +1928,7 @@ class FpgForConditionalGeneration(BartPreTrainedModel):
             attention_mask=attention_mask,
             decoder_input_ids=decoder_input_ids,
             encoder_outputs=encoder_outputs,
+            user_vec=user_vec,
             decoder_attention_mask=decoder_attention_mask,
             head_mask=head_mask,
             decoder_head_mask=decoder_head_mask,
@@ -1951,6 +1967,31 @@ class FpgForConditionalGeneration(BartPreTrainedModel):
             encoder_attentions=outputs.encoder_attentions,
         )
 
+    @classmethod
+    def _supports_default_dynamic_cache(cls):
+        # This BART decoder returns per-layer tuples of self- and cross-attention KV.
+        return False
+
+    def _prepare_model_inputs(self, inputs=None, bos_token_id=None, model_kwargs=None):
+        if model_kwargs is not None and model_kwargs.get("encoder_outputs") is not None:
+            # HF expands ModelOutput in place for beam search. Keep the caller's batch reusable.
+            encoded = copy.copy(_as_encoder_output(model_kwargs["encoder_outputs"]))
+            model_kwargs["encoder_outputs"] = encoded
+            if model_kwargs.get("attention_mask") is None and getattr(encoded, "attention_mask", None) is not None:
+                model_kwargs["attention_mask"] = encoded.attention_mask
+        return super()._prepare_model_inputs(inputs, bos_token_id, model_kwargs)
+
+    def _prepare_decoder_input_ids_for_generation(
+        self, batch_size, model_input_name, model_kwargs, decoder_start_token_id, device=None
+    ):
+        # The encoder has already consumed the click history. Only its output needs to follow the beams.
+        model_kwargs["encoder_outputs"] = _as_encoder_output(model_kwargs["encoder_outputs"])
+        model_kwargs.pop("h_inputs_ids", None)
+        model_kwargs.pop("h_attention_mask", None)
+        return super()._prepare_decoder_input_ids_for_generation(
+            batch_size, model_input_name, model_kwargs, decoder_start_token_id, device
+        )
+
     def prepare_inputs_for_generation(
         self,
         decoder_input_ids,
@@ -1962,6 +2003,7 @@ class FpgForConditionalGeneration(BartPreTrainedModel):
         cross_attn_head_mask=None,
         use_cache=None,
         encoder_outputs=None,
+        user_vec=None,
         **kwargs,
     ):
         # cut decoder_input_ids if past_key_values is used
@@ -1980,6 +2022,7 @@ class FpgForConditionalGeneration(BartPreTrainedModel):
         return {
             "input_ids": None,  # encoder_outputs is defined. input_ids not needed
             "encoder_outputs": encoder_outputs,
+            "user_vec": user_vec,
             "past_key_values": past_key_values,
             "decoder_input_ids": decoder_input_ids,
             "attention_mask": attention_mask,
@@ -1987,7 +2030,8 @@ class FpgForConditionalGeneration(BartPreTrainedModel):
             "head_mask": head_mask,
             "decoder_head_mask": decoder_head_mask,
             "cross_attn_head_mask": cross_attn_head_mask,
-            "use_cache": use_cache,  # change this to avoid caching (presumably for debugging)
+            "use_cache": use_cache,
+            **{key: kwargs[key] for key in ("output_attentions", "output_hidden_states") if key in kwargs},
         }
 
     def prepare_decoder_input_ids_from_labels(self, labels: torch.Tensor):
